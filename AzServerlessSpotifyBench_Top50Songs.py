@@ -74,7 +74,7 @@ if args.dry_run and args.skip_top:
 
 
 def setup_logging(claude_mode: bool):
-    file_handler = RotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=3)
+    file_handler = RotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
     file_handler.setFormatter(
         logging.Formatter(CLAUDE_FMT if claude_mode else FMT)
     )
@@ -298,6 +298,8 @@ def push_to_artist_genres(engine, LASTFM_API_KEY):
                 SELECT DISTINCT artist_id, artist FROM top_artists
                 UNION
                 SELECT DISTINCT artist_id, artist FROM top_tracks
+                UNION
+                SELECT DISTINCT artist_id, artist FROM saved_tracks
             ) all_artists
             WHERE artist_id NOT IN (SELECT DISTINCT artist_id FROM artist_genres)
             """))
@@ -434,6 +436,47 @@ def create_and_push_spotify_top_artists(spotify, engine):
         """))
         log_data_refresh(engine, 'top_artists')
 
+def create_and_push_saved_tracks(spotify, engine):
+    first = spotify.current_user_saved_tracks(limit=50, offset=0)
+    pages = [first]
+    for offset in range(50, first['total'], 50):
+        pages.append(spotify.current_user_saved_tracks(limit=50, offset=offset))
+
+    rows = []
+    for results in pages:
+        for item in results['items']:
+            t = item['track']
+            rows.append({
+                'track_id': t['id'],
+                'added_at_utc': item['added_at'],
+                'track_name': t['name'],
+                'artist': t['artists'][0]['name'],
+                'artist_id': t['artists'][0]['id'],
+                'album': t['album']['name'],
+                'duration_ms': t['duration_ms'],
+                'explicit': t.get('explicit', None),
+            })
+
+    df = pd.DataFrame(rows)
+    df['added_at_utc'] = pd.to_datetime(df['added_at_utc'], format='ISO8601', utc=True).dt.tz_localize(None)
+    df.to_sql('saved_tracks', engine, if_exists='replace', index=False,
+              dtype={'added_at_utc': DATETIME2(precision=0)})
+    with engine.begin() as conn:
+        conn.execute(text("""
+            ALTER TABLE saved_tracks 
+            ALTER COLUMN track_id NVARCHAR(255) NOT NULL
+        """))
+        conn.execute(text("""
+            ALTER TABLE saved_tracks 
+            ADD CONSTRAINT PK_saved_tracks PRIMARY KEY (track_id)
+        """))
+        conn.execute(text("""
+            CREATE INDEX covering_saved_tracks_added_at_idx
+            ON saved_tracks (added_at_utc DESC)
+            INCLUDE (track_name, artist, artist_id, duration_ms, explicit)
+        """))
+        log_data_refresh(engine, 'saved_tracks')
+
 def create_and_push_current_playback(spotify, engine):
     current = spotify.current_playback()
 
@@ -565,7 +608,7 @@ def main():
     retry_capture = setup_logging(args.claude_mode)
     with claude_log(args.claude_mode):
         logger.info("=" * 50)
-        logger.info("Pipeline run starting: ")
+        logger.info("Pipeline run starting.")
 
         try:
             # Spotify credentials
@@ -603,7 +646,7 @@ def main():
                 client_id=SPOTIPY_CLIENT_ID,
                 client_secret=SPOTIPY_CLIENT_SECRET,
                 redirect_uri=SPOTIPY_REDIRECT_URI,
-                scope="user-read-recently-played,user-read-playback-state,user-top-read"
+                scope="user-read-recently-played,user-read-playback-state,user-top-read,user-library-read"
             )
             spotify = spotipy.Spotify(
                 auth_manager=sp,
@@ -630,8 +673,10 @@ def main():
                 if args.full or (pd.Timestamp.now(timezone.utc).floor('s').tz_localize(None).dayofweek == 0 and not args.skip_top):
                     create_and_push_spotify_top_tracks(spotify, engine)
                     create_and_push_spotify_top_artists(spotify, engine)
+                    create_and_push_saved_tracks(spotify, engine)
+                    logger.info("Updated top tracks/artists and saved tracks (weekly refresh on Mondays UTC and when --full is passed).")
                 else:
-                    logger.info("Skipping top tracks/artists (weekly refresh on Mondays UTC).")
+                    logger.info("Skipped top tracks/artists and saved tracks (weekly refresh on Mondays UTC and when --full is passed).")
                 
                 create_and_push_current_playback(spotify, engine)
                 create_and_push_play_queue(spotify, engine)

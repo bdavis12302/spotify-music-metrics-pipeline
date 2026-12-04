@@ -1,4 +1,4 @@
-SELECT * FROM recently_played
+SELECT * FROM recently_played order by played_at_utc desc
 SELECT * FROM listening_history
 SELECT * FROM artist_genres
 SELECT * FROM top_tracks
